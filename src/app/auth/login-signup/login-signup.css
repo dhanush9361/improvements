@@ -1,7 +1,7 @@
 /* Sliding image columns - tuned for smooth, hang-free playback */
 .image-column,
 .image-column-reverse {
-  --slide-duration: 10s;
+  --slide-duration: 60s;
   will-change: transform;
   contain: layout paint style;
   backface-visibility: hidden;

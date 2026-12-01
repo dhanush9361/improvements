@@ -18,7 +18,7 @@ import {
   Validators,
 } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
-import { TimeoutError, finalize, timeout } from 'rxjs';
+import { Observable, TimeoutError, catchError, finalize, map, of, switchMap, tap, timeout } from 'rxjs';
 import { AuthService, TwoFactorChallenge } from '../../services/auth';
 import { homeRouteFor } from '../../guards/role.guard';
 import { InviteService, getInviteErrorMessage } from '../../services/invite.service';
@@ -41,6 +41,52 @@ const NAME_PATTERN = /^[A-Za-z]+$/;
 const STRONG_PASSWORD_PATTERN = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).+$/;
 // Defensive client-side check only - the server is the real authority on token validity.
 const INVITE_TOKEN_PATTERN = /^\S{8,512}$/;
+
+/** Each password rule is checked on its own, so only the unmet ones are shown. */
+const PASSWORD_RULES: ReadonlyArray<{ label: string; test: (value: string) => boolean }> = [
+  {
+    label: `${LIMITS.passwordMin}-${LIMITS.passwordMax} characters`,
+    test: (value) => value.length >= LIMITS.passwordMin && value.length <= LIMITS.passwordMax,
+  },
+  { label: 'an uppercase letter', test: (value) => /[A-Z]/.test(value) },
+  { label: 'a lowercase letter', test: (value) => /[a-z]/.test(value) },
+  { label: 'a number', test: (value) => /\d/.test(value) },
+  { label: 'a special character', test: (value) => /[^A-Za-z0-9]/.test(value) },
+];
+
+/** Common typing mistakes in e-mail domains -> the domain the user most likely meant. */
+const EMAIL_DOMAIN_TYPOS: Readonly<Record<string, string>> = {
+  'gmail.co': 'gmail.com',
+  'gmail.con': 'gmail.com',
+  'gmail.cm': 'gmail.com',
+  'gmail.om': 'gmail.com',
+  'gmial.com': 'gmail.com',
+  'gmai.com': 'gmail.com',
+  'gmal.com': 'gmail.com',
+  'gamil.com': 'gmail.com',
+  'gnail.com': 'gmail.com',
+  'gmaill.com': 'gmail.com',
+  'yahoo.con': 'yahoo.com',
+  'yaho.com': 'yahoo.com',
+  'yahooo.com': 'yahoo.com',
+  'hotmail.con': 'hotmail.com',
+  'hotmial.com': 'hotmail.com',
+  'hotmal.com': 'hotmail.com',
+  'outlook.con': 'outlook.com',
+  'outlok.com': 'outlook.com',
+};
+
+/** Temporary-mail providers. Not a complete list - the backend should hold the full one. */
+const DISPOSABLE_EMAIL_DOMAINS: ReadonlySet<string> = new Set([
+  'mailinator.com',
+  'yopmail.com',
+  'guerrillamail.com',
+  '10minutemail.com',
+  'temp-mail.org',
+  'tempmail.com',
+  'trashmail.com',
+  'sharklasers.com',
+]);
 
 const PHONE_LENGTHS_BY_COUNTRY_CODE: Readonly<Record<string, readonly [number, number]>> = {
   '+1': [10, 10],
@@ -76,7 +122,7 @@ type SectionId = 'signup' | 'login' | 'forgot';
 
 const REQUIRED_MESSAGES: Readonly<Record<SignupField, string>> = {
   firstName: 'First Name is required.',
-  lastName: 'Last Name is required.',
+  lastName: '', // Last Name is optional
   email: 'Email ID is required.',
   countryCode: 'Country Code is required.',
   phoneNumber: 'Phone Number is required.',
@@ -127,6 +173,30 @@ const strictEmailValidator: ValidatorFn = (control: AbstractControl): Validation
   const value = String(control.value ?? '').trim();
   if (!value) return null; // empty is handled by Validators.required
   return EMAIL_PATTERN.test(value) ? null : { email: true };
+};
+
+/**
+ * Extra checks for NEW accounts only. Login / Forgot Password keep strictEmailValidator,
+ * so users who are already registered are never blocked by these rules.
+ */
+const signupEmailValidator: ValidatorFn = (control: AbstractControl): ValidationErrors | null => {
+  const value = String(control.value ?? '').trim();
+  if (!value) return null;
+  if (!EMAIL_PATTERN.test(value)) return { email: true };
+
+  const [localPart, domain] = value.toLowerCase().split('@');
+  if (
+    localPart.length > 64 ||
+    localPart.startsWith('.') ||
+    localPart.endsWith('.') ||
+    localPart.includes('..')
+  ) {
+    return { email: true };
+  }
+  const suggestion = EMAIL_DOMAIN_TYPOS[domain];
+  if (suggestion) return { emailTypo: `${localPart}@${suggestion}` };
+  if (DISPOSABLE_EMAIL_DOMAINS.has(domain)) return { disposableEmail: true };
+  return null;
 };
 
 const phoneNumberValidator: ValidatorFn = (control: AbstractControl): ValidationErrors | null => {
@@ -192,6 +262,8 @@ export class LoginSignup {
 
   protected readonly loggingIn = signal(false);
   protected readonly loginError = signal('');
+  /** Shown on the login form only if automatic login after signup is not possible. */
+  protected readonly loginNotice = signal('');
 
   /* ---- 2FA (e-mail OTP) step of login ---- */
   /** Set after a correct password on an account with 2FA on; the OTP form replaces the password form. */
@@ -259,17 +331,13 @@ export class LoginSignup {
       }),
       lastName: new FormControl('', {
         nonNullable: true,
-        validators: [
-          Validators.required,
-          Validators.maxLength(LIMITS.name),
-          Validators.pattern(NAME_PATTERN),
-        ],
+        validators: [Validators.maxLength(LIMITS.name), Validators.pattern(NAME_PATTERN)],
       }),
       email: new FormControl('', {
         nonNullable: true,
         validators: [
           Validators.required,
-          strictEmailValidator,
+          signupEmailValidator,
           Validators.maxLength(LIMITS.signupEmail),
         ],
       }),
@@ -310,7 +378,12 @@ export class LoginSignup {
     // Phone length rules depend on the selected country code.
     this.signupForm.controls.countryCode.valueChanges
       .pipe(takeUntilDestroyed())
-      .subscribe(() => this.signupForm.controls.phoneNumber.updateValueAndValidity());
+      .subscribe(() => {
+        const phone = this.signupForm.controls.phoneNumber;
+        phone.updateValueAndValidity();
+        // Show the length error at once if the typed number does not fit the new country.
+        if (phone.value) phone.markAsTouched();
+      });
 
     // Any edit to the email clears the stale "already exists" server error.
     this.signupForm.controls.email.valueChanges
@@ -356,12 +429,32 @@ export class LoginSignup {
     this.document.getElementById(sectionId)?.scrollIntoView({ behavior, block: 'start' });
   }
 
+  /** First / Last Name: letters only - numbers, symbols and spaces are removed. */
+  protected onNameInput(event: Event, field: 'firstName' | 'lastName'): void {
+    const input = event.target as HTMLInputElement;
+    const letters = input.value.replace(/[^A-Za-z]/g, '').slice(0, LIMITS.name);
+    if (input.value !== letters) input.value = letters;
+    this.signupForm.controls[field].setValue(letters);
+  }
+
+  /** Phone: digits only, limited to the maximum length of the selected country. */
+  protected onPhoneInput(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    const range = PHONE_LENGTHS_BY_COUNTRY_CODE[this.signupForm.controls.countryCode.value];
+    const maxDigits = range ? range[1] : LIMITS.phoneInput;
+    const digits = input.value.replace(/\D/g, '').slice(0, maxDigits);
+    if (input.value !== digits) input.value = digits;
+    this.signupForm.controls.phoneNumber.setValue(digits);
+  }
+
   protected fieldError(field: SignupField): string {
     if (field === 'email' && this.emailTaken()) return 'Email ID already exists.';
 
     const control = this.signupForm.controls[field];
     const errors = control.errors;
-    if (!control.touched || !errors) return '';
+    // Password rules update while typing; other fields show errors after leaving the field.
+    const show = control.touched || (field === 'password' && control.dirty);
+    if (!show || !errors) return '';
 
     if (errors['required']) return REQUIRED_MESSAGES[field];
 
@@ -376,21 +469,26 @@ export class LoginSignup {
       }
       case 'email':
         if (errors['maxlength']) return `Email ID must not exceed ${LIMITS.signupEmail} characters.`;
+        if (errors['emailTypo']) return `Did you mean ${errors['emailTypo']}?`;
+        if (errors['disposableEmail']) return 'Temporary email addresses are not allowed.';
         return 'Enter a valid email address (e.g. name@example.com).';
-      case 'phoneNumber':
+      case 'phoneNumber': {
         if (errors['phoneFormat']) return 'Enter a valid phone number.';
         if (errors['phoneLength']) {
-          return 'Enter a phone number with a valid length for the selected country code.';
+          const code = this.signupForm.controls.countryCode.value;
+          const range = PHONE_LENGTHS_BY_COUNTRY_CODE[code];
+          if (!range) return 'Select a country code.';
+          const [min, max] = range;
+          const expected = min === max ? `${min}` : `${min}-${max}`;
+          return `Phone Number must be ${expected} digits for ${code}.`;
         }
         return '';
-      case 'password':
-        if (errors['minlength'] || errors['maxlength']) {
-          return `Password must be between ${LIMITS.passwordMin} and ${LIMITS.passwordMax} characters.`;
-        }
-        if (errors['pattern']) {
-          return 'Passwords Must include uppercase, lowercase, number, and special character.';
-        }
-        return '';
+      }
+      case 'password': {
+        const value = this.signupForm.controls.password.value;
+        const unmet = PASSWORD_RULES.filter((rule) => !rule.test(value)).map((rule) => rule.label);
+        return unmet.length ? `Password needs: ${unmet.join(', ')}.` : '';
+      }
       default:
         return '';
     }
@@ -410,9 +508,10 @@ export class LoginSignup {
 
     // getRawValue() so the disabled (invite-locked) email is included.
     const value = this.signupForm.getRawValue();
+    const email = value.email.trim().toLowerCase();
     const payload = {
       firstName: value.firstName.trim(),
-      lastName: value.lastName.trim(),
+      lastName: value.lastName.trim(), // optional - sent as '' when left empty
       countryCode: value.countryCode,
       phoneNumber: value.phoneNumber.trim(),
       password: value.password, // never trim / log passwords
@@ -422,31 +521,71 @@ export class LoginSignup {
 
     const token = this.inviteToken();
     if (token) {
-      this.inviteService
-        .accept(token, payload)
-        .pipe(
-          finalize(() => this.submitting.set(false)),
-          takeUntilDestroyed(this.destroyRef),
-        )
-        .subscribe({
-          next: () => this.onSignupSuccess(),
-          error: (error: HttpErrorResponse) =>
-            this.signupError.set(
-              getInviteErrorMessage(error, 'Unable to complete signup. Please try again.'),
-            ),
-        });
+      this.createAccountAndLogin(
+        this.inviteService.accept(token, payload),
+        email,
+        value.password,
+        (error) =>
+          this.signupError.set(
+            getInviteErrorMessage(error, 'Unable to complete signup. Please try again.'),
+          ),
+      );
       return;
     }
 
-    this.auth
-      .register({ ...payload, email: value.email.trim().toLowerCase() })
+    this.createAccountAndLogin(
+      this.auth.register({ ...payload, email }),
+      email,
+      value.password,
+      (error) => this.onRegisterError(error),
+    );
+  }
+
+  /**
+   * Creates the account, then logs in with the same credentials so the learner lands
+   * on the Dashboard. A login failure is handled separately: the account already exists.
+   */
+  private createAccountAndLogin(
+    createAccount$: Observable<unknown>,
+    email: string,
+    password: string,
+    onCreateError: (error: HttpErrorResponse) => void,
+  ): void {
+    createAccount$
       .pipe(
+        tap(() => this.signupCompleted.set(true)),
+        switchMap(() =>
+          this.auth.login({ email, password, rememberMe: false }).pipe(
+            map((outcome) => ({ outcome, failure: null })),
+            catchError((failure: HttpErrorResponse) => of({ outcome: null, failure })),
+          ),
+        ),
         finalize(() => this.submitting.set(false)),
         takeUntilDestroyed(this.destroyRef),
       )
       .subscribe({
-        next: () => this.onSignupSuccess(),
-        error: (error: HttpErrorResponse) => this.onRegisterError(error),
+        next: ({ outcome, failure }) => {
+          this.clearInviteState();
+          this.signupForm.reset();
+          this.signupCompleted.set(false);
+
+          if (!outcome) {
+            this.showLoginAfterSignup(email);
+            // 403 explains why access is blocked (inactive account / no package).
+            if (failure?.status === 403) this.loginError.set(this.toLoginMessage(failure));
+            return;
+          }
+
+          if (outcome.twoFactorRequired) {
+            this.showLoginAfterSignup(email);
+            this.loginForm.controls.rememberMe.setValue(false);
+            this.startTwoFactor(outcome.challenge);
+            return;
+          }
+
+          void this.router.navigate([homeRouteFor(outcome.user)], { replaceUrl: true });
+        },
+        error: (error: HttpErrorResponse) => onCreateError(error),
       });
   }
 
@@ -466,10 +605,12 @@ export class LoginSignup {
     this.signupError.set(safeServerMessage(error, 'Account creation failed. Please try again.'));
   }
 
-  private onSignupSuccess(): void {
-    this.signupCompleted.set(true);
-    this.clearInviteState();
-    this.signupForm.reset();
+  /** Fallback only: the account was created but we could not open the Dashboard directly. */
+  private showLoginAfterSignup(email: string): void {
+    this.loginForm.reset();
+    this.loginForm.controls.email.setValue(email);
+    this.loginError.set('');
+    this.loginNotice.set('Account created successfully. Please log in.');
 
     void this.router
       .navigate(['/auth'], { queryParams: { view: 'login' }, replaceUrl: true })
@@ -543,6 +684,7 @@ export class LoginSignup {
 
     this.loggingIn.set(true);
     this.loginError.set('');
+    this.loginNotice.set('');
 
     const value = this.loginForm.getRawValue();
 
@@ -560,11 +702,7 @@ export class LoginSignup {
         next: (outcome) => {
           if (outcome.twoFactorRequired) {
             // Password was right, but 2FA is on: no session yet - ask for the e-mailed code.
-            this.otpForm.reset();
-            this.otpError.set('');
-            this.twoFactor.set(outcome.challenge);
-            // Authenticator codes come from the app - there is nothing to resend.
-            if (outcome.challenge.method === 'EMAIL') this.startOtpCooldown();
+            this.startTwoFactor(outcome.challenge);
             return;
           }
           void this.router.navigate([homeRouteFor(outcome.user)]);
@@ -576,6 +714,14 @@ export class LoginSignup {
   /* ------------------------------------------------------------------------ */
   /*  Login step 2 - e-mail OTP (only for accounts with 2FA on)               */
   /* ------------------------------------------------------------------------ */
+
+  private startTwoFactor(challenge: TwoFactorChallenge): void {
+    this.otpForm.reset();
+    this.otpError.set('');
+    this.twoFactor.set(challenge);
+    // Authenticator codes come from the app - there is nothing to resend.
+    if (challenge.method === 'EMAIL') this.startOtpCooldown();
+  }
 
   /** Keeps the OTP box numeric-only and clears the previous error while typing. */
   protected onOtpInput(event: Event): void {
